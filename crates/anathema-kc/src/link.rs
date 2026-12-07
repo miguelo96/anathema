@@ -114,6 +114,20 @@ fn dict_remove(d: &mut Vec<(String, Value)>, key: &str) {
     d.retain(|(k, _)| k != key);
 }
 
+/// For `__ZN<n><Class><m>_RESERVED<Class><k>Ev` (an OSMetaClass padding slot), the class name.
+fn reserved_class(name: &str) -> Option<&str> {
+    fn num(s: &str) -> Option<(usize, &str)> {
+        let d = s.bytes().take_while(u8::is_ascii_digit).count();
+        Some((s[..d].parse().ok()?, &s[d..]))
+    }
+    let (n, r) = num(name.strip_prefix("__ZN")?)?;
+    let (class, r) = (r.get(..n)?, r.get(n..)?);
+    let (m, r) = num(r)?;
+    let (method, tail) = (r.get(..m)?, r.get(m..)?);
+    let k = method.strip_prefix("_RESERVED")?.strip_prefix(class)?;
+    (tail == "Ev" && !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit())).then_some(class)
+}
+
 fn put64(img: &mut [u8], at: u64, v: u64, what: &str) -> Result<()> {
     let at = at as usize;
     img.get_mut(at..at + 8).ok_or_else(|| anyhow!("{what} at {at:#x} is outside the image"))?.copy_from_slice(&v.to_le_bytes());
@@ -253,6 +267,33 @@ pub fn link(cfg: &Config) -> Result<Output> {
     // the stand-in amfi stub (xor eax,eax; ret) sits at spare page 2 + 0x800, a fixed distance
     // past the kext block because the plist length is not known yet
     let stub_va = cur + PLIST_RESERVE + 0x1000 + 0x800;
+
+    // A kext built against an older SDK still names the padding slots (_RESERVED<Class>N) that a
+    // newer family has since filled with real methods, so those names are no longer exported.
+    // Apple's linker patches such vtable entries with the parent's entry at the same slot; without
+    // that they would bind to the return-0 stub. Read the parent vtables now, before relocation.
+    let mut parent_vt: HashMap<String, (u64, Vec<u8>)> = HashMap::new();
+    for e in &entries {
+        let Some(x) = &e.exe else { continue };
+        let Some(dy) = x.m.dysymtab else { continue };
+        for i in dy[4]..dy[4] + dy[5] {
+            let Some(class) = reserved_class(&x.m.sym_at(i)?.name).map(str::to_string) else { continue };
+            let vt = format!("__ZTV{}{class}", class.len());
+            if parent_vt.contains_key(&vt) {
+                continue;
+            }
+            for p in &entries {
+                let Some(px) = &p.exe else { continue };
+                if let Some(v) = px.m.find_sym(&vt)? {
+                    let end = px.img.len().min(v as usize + 8 * 4096);
+                    parent_vt.insert(vt.clone(), (px.load, px.img.get(v as usize..end).unwrap_or_default().to_vec()));
+                    break;
+                }
+            }
+        }
+    }
+    let mut vt_patched = Vec::new();
+
     let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let (mut ext64, mut branch, mut rebase) = (0u64, 0u64, 0u64);
     for e in entries.iter_mut() {
@@ -261,7 +302,17 @@ pub fn link(cfg: &Config) -> Result<Output> {
         search.extend(deps_closure(&e.bid));
         let dy = x.m.dysymtab.ok_or_else(|| anyhow!("{}: no LC_DYSYMTAB", e.bid))?;
         let mut cache: HashMap<String, u64> = HashMap::new();
-        let mut resolve = |m: &Macho, i: u32| -> Result<u64> {
+        // this kext's own vtables (start addresses), to turn a relocation address into a slot
+        let mut own_vt: Vec<u64> = Vec::new();
+        for i in 0..x.m.symtab.map(|t| t[1]).unwrap_or(0) {
+            let s = x.m.sym_at(i)?;
+            if s.name.starts_with("__ZTV") && s.n_type & 0x0e == 0x0e {
+                own_vt.push(s.value);
+            }
+        }
+        own_vt.sort_unstable();
+        let bid = e.bid.clone();
+        let mut resolve = |m: &Macho, i: u32, ra: u64| -> Result<u64> {
             let name = m.sym_at(i)?.name;
             if let Some(v) = cache.get(&name) {
                 return Ok(*v);
@@ -271,6 +322,19 @@ pub fn link(cfg: &Config) -> Result<Output> {
                 .find_map(|bid| exports_index.get(bid.as_str()).and_then(|&j| exports_by[j].1.get(&name).copied()))
                 .or_else(|| ksyms.get(&name).copied())
                 .or_else(|| exports_by.iter().find_map(|(_, ex)| ex.get(&name).copied()));
+            // a padding slot the parent has since filled: the slot number is the same in every
+            // subclass, so it comes from this kext's vtable and the entry from the parent's
+            let addr = addr.or_else(|| {
+                let class = reserved_class(&name)?;
+                let (load, vt) = parent_vt.get(&format!("__ZTV{}{class}", class.len()))?;
+                let start = *own_vt.iter().rev().find(|&&v| v <= ra)?;
+                let at = (ra - start) as usize;
+                let v = u64::from_le_bytes(vt.get(at..at + 8)?.try_into().ok()?);
+                (at >= 16 && v != 0).then(|| {
+                    vt_patched.push(format!("   {name} in {bid}: slot {} -> {:#x}", at / 8 - 2, load + v));
+                    load + v
+                })
+            });
             let addr = match addr {
                 Some(a) => a,
                 None => {
@@ -288,11 +352,11 @@ pub fn link(cfg: &Config) -> Result<Output> {
             let ra = i32::from_le_bytes(rec[..4].try_into().unwrap());
             let w = u32::from_le_bytes(rec[4..].try_into().unwrap());
             let (sn, ty, ln, pc) = (w & 0xff_ffff, (w >> 28) & 0xf, (w >> 25) & 3, (w >> 24) & 1);
-            let s = resolve(&x.m, sn)?;
             if ra < 0 {
                 bail!("{}: negative relocation address {ra}", e.bid);
             }
             let ra = ra as u64;
+            let s = resolve(&x.m, sn, ra)?;
             if ty == 0 && ln == 3 && pc == 0 {
                 let add = get64(&x.img, ra, "relocation")?;
                 put64(&mut x.img, ra, s.wrapping_add(add), "relocation")?;
@@ -456,6 +520,10 @@ pub fn link(cfg: &Config) -> Result<Output> {
         plist.len()
     ));
     report.lines.push(format!("corecrypto start {cc_start:#x} kmod {cc_kmod:#x}"));
+    if !vt_patched.is_empty() {
+        report.lines.push(format!("vtable padding slots patched from the parent class ({}):", vt_patched.len()));
+        report.lines.extend(vt_patched);
+    }
     if !missing.is_empty() {
         report.lines.push(format!("UNRESOLVED symbols ({}):", missing.len()));
         for (name, who) in missing.iter().take(40) {
@@ -464,4 +532,20 @@ pub fn link(cfg: &Config) -> Result<Output> {
         }
     }
     Ok(Output { xkc, map, report })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserved_class;
+
+    #[test]
+    fn reserved_slot_names() {
+        assert_eq!(reserved_class("__ZN19IONetworkController29_RESERVEDIONetworkController6Ev"), Some("IONetworkController"));
+        assert_eq!(reserved_class("__ZN19IONetworkController30_RESERVEDIONetworkController10Ev"), Some("IONetworkController"));
+        assert_eq!(reserved_class("__ZN8OSObject18_RESERVEDOSObject0Ev"), Some("OSObject"));
+        assert_eq!(reserved_class("__ZN19IONetworkController20allocatePacketNoWaitEj"), None);
+        assert_eq!(reserved_class("__ZN19IONetworkController29_RESERVEDIOEthernetController6Ev"), None);
+        assert_eq!(reserved_class("__ZN19IONetworkController25_RESERVEDIONetworkControllerEv"), None);
+        assert_eq!(reserved_class("__ZN3Foo"), None);
+    }
 }
