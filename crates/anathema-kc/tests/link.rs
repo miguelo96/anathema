@@ -222,6 +222,22 @@ fn prelink_keys_and_codeless_and_strip_edit_plist() {
 }
 
 #[test]
+fn undefer_drops_iomatchdefer_from_the_named_bundle_only() {
+    let dir = temp_dir("undefer");
+    let ext = dir.join("ext");
+    let p = "<key>IOKitPersonalities</key><dict><key>Kbd</key><dict><key>IOMatchDefer</key><true/><key>IOProviderClass</key><string>IOUSBHostInterface</string></dict></dict>";
+    bundle(&ext, "A", "com.test.a", Some(&build_kext(&spec_a())), &[], p);
+    bundle(&ext, "C", "com.test.c", Some(&build_kext(&spec_a())), &[], p);
+    let mut c = cfg(&dir, vec![ext], &["com.test.a", "com.test.c"]);
+    c.undefer = vec!["com.test.a".into()];
+    let all = infos(&link(&c).unwrap().xkc);
+    let kbd = |id: &str| info_for(&all, id).get("IOKitPersonalities").and_then(|p| p.get("Kbd")).cloned().unwrap();
+    assert!(kbd("com.test.a").get("IOMatchDefer").is_none());
+    assert_eq!(kbd("com.test.a").get("IOProviderClass").and_then(Value::as_str), Some("IOUSBHostInterface"));
+    assert_eq!(kbd("com.test.c").get("IOMatchDefer").and_then(Value::as_bool), Some(true));
+}
+
+#[test]
 fn prefer_last_takes_bundle_from_last_ext() {
     let dir = temp_dir("prefer");
     let (e1, e2) = (dir.join("e1"), dir.join("e2"));

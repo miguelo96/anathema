@@ -41,6 +41,8 @@ pub struct Config {
     pub add_lib: Vec<(String, String, String)>,
     pub codeless: Vec<String>,
     pub prefer_last: Vec<String>,
+    /// bundle ids whose personalities lose IOMatchDefer
+    pub undefer: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -469,6 +471,15 @@ pub fn link(cfg: &Config) -> Result<Output> {
         for (sb, sk) in &cfg.strip {
             if *sb == e.bid {
                 dict_remove(d, sk);
+            }
+        }
+        if cfg.undefer.contains(&e.bid) {
+            if let Some((_, Value::Dict(ps))) = d.iter_mut().find(|(k, _)| k == "IOKitPersonalities") {
+                for (_, p) in ps.iter_mut() {
+                    if let Value::Dict(p) = p {
+                        dict_remove(p, "IOMatchDefer");
+                    }
+                }
             }
         }
         for (pb, pn) in &cfg.drop_personality {

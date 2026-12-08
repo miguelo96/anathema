@@ -47,6 +47,14 @@ const PREFER_LAST: [&str; 7] = [
     "com.apple.kec.XrtHostedXnu",
     "com.apple.security.AppleImage4",
 ];
+/// The USB keyboard and mouse drivers, as the 27.3 stick build passes them to kcbuild.py --undefer:
+/// their personalities wait for a DriverKit handoff that never comes, so nothing binds.
+const UNDEFER: [&str; 4] = [
+    "com.apple.driver.usb.IOUSBHostHIDDevice",
+    "com.apple.driver.usb.IOUSBHostHIDDeviceSafeBoot",
+    "com.apple.iokit.IOHIDEventDriver",
+    "com.apple.iokit.IOHIDEventDriverSafeBoot",
+];
 
 const DROP_PERSONALITY: [(&str, &str); 3] = [
     ("com.apple.iokit.IOUSBHostFamily", "AppleUSBHostResourcesTypeC"),
@@ -74,6 +82,7 @@ pub fn kc_config(tahoe_ext: &Path, k27_ext: &Path, kernel: &Path) -> Config {
         // every laptop has and no PC has an SMC for: USB never starts. the plain AppleUSBHostResources takes over.
         drop_personality: DROP_PERSONALITY.iter().map(|(b, p)| (s(b), s(p))).collect(),
         codeless: vec![s("com.apple.driver.AppleMobileFileIntegrity")],
+        undefer: UNDEFER.iter().map(|r| s(r)).collect(),
         ..Default::default()
     }
 }

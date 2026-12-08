@@ -171,6 +171,13 @@ fn kc_config_matches_mkkc() {
     assert_eq!(c.drop_personality, drop);
     assert_eq!(c.drop_personality.len(), 3);
     assert_eq!(c.codeless, ["com.apple.driver.AppleMobileFileIntegrity"]);
+    assert_eq!(
+        c.undefer,
+        [
+            "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.driver.usb.IOUSBHostHIDDeviceSafeBoot",
+            "com.apple.iokit.IOHIDEventDriver", "com.apple.iokit.IOHIDEventDriverSafeBoot",
+        ]
+    );
     assert!(c.no_start.is_empty() && c.set_true.is_empty() && c.rename.is_empty() && c.add_lib.is_empty() && c.overrides.is_empty());
 }
 
